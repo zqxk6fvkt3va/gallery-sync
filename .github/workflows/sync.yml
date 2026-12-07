@@ -2,7 +2,7 @@ name: gallery-sync
 
 on:
   schedule:
-    - cron: "30 */3 * * *"    # every 3h, offset from the other repo's :00 run
+    - cron: "30 * * * *"      # hourly at :30, clear of the other repo's :00 run
   workflow_dispatch:
   push:
     branches: [main]
@@ -38,7 +38,7 @@ jobs:
           NSFW_CHAT_ID: ${{ secrets.OWNER_ID }}
           GH_PAT: ${{ secrets.STATE_TOKEN }}
           TG_AS_DOCUMENT: "1"      # keep originals bit-identical
-          NSFW_MAX_ALBUMS: "2"
+          NSFW_MAX_ALBUMS: "4"
         working-directory: scripts
         run: |
           set +e

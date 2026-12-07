@@ -304,10 +304,19 @@ def _send_range(blobs, caption, sent):
 
 def send_album(blobs, caption):
     """Deliver every prepared photo. True if at least one landed."""
+    return send_album_count(blobs, caption) > 0
+
+
+def send_album_count(blobs, caption):
+    """Deliver photos and report exactly how many landed.
+
+    The count is what makes resumable delivery possible: the caller checkpoints
+    after every group, so a killed run never loses or repeats photos.
+    """
     if not blobs:
-        return False
+        return 0
     sent = [0]
     _send_range(blobs, caption, sent)
     if sent[0] < len(blobs):
         print(f"album: {sent[0]}/{len(blobs)} photos delivered", file=sys.stderr)
-    return sent[0] > 0
+    return sent[0]

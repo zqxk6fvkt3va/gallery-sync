@@ -86,6 +86,8 @@ def feed_page(s, page=1):
              headers={**H, "X-Requested-With": "XMLHttpRequest",
                       "Referer": f"{SITE}/"},
              params={"queryString": "", "prev_items": 0, "p": page})
+    if r is None:
+        return []
     out, seen = [], set()
     for m in re.finditer(r'class="video_name"[^>]*>\s*<a href="/album/(\d+)"[^>]*>(.*?)</a>',
                          r.text, re.S):

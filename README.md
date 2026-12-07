@@ -23,3 +23,5 @@ costs only 11 API calls.
 | `BOT_TOKEN` | telegram bot token |
 | `OWNER_ID` | the only chat allowed to receive anything |
 | `STATE_TOKEN` | fine-grained PAT, Contents read & write |
+
+<!-- 2026-12-07T21:47:51Z -->

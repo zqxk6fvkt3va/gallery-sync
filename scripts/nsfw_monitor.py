@@ -60,14 +60,32 @@ except ImportError:
     esc = _h.escape
 
 
+
+def _get(s, url, headers=None, tries=3, timeout=60, **kw):
+    """GET with retries. nsfwalbum regularly takes 30-60s on big album pages and
+    silently drops connections; a single timeout must not fail the whole run."""
+    last = None
+    for attempt in range(tries):
+        try:
+            r = s.get(url, headers=headers or H, timeout=timeout, **kw)
+            if r.status_code == 200:
+                return r
+            last = f"HTTP {r.status_code}"
+        except Exception as e:
+            last = type(e).__name__
+        if attempt < tries - 1:
+            time.sleep(2 * (attempt + 1))
+    print(f"  GET failed after {tries} tries ({last}): {url[:70]}", file=sys.stderr)
+    return None
+
+
 # ------------------------------------------------------------------ scraping
 def feed_page(s, page=1):
     """One feed page -> [(album_id, title), ...]."""
-    r = s.get(f"{SITE}/backend.php",
-              params={"queryString": "", "prev_items": 0, "p": page},
-              headers={**H, "X-Requested-With": "XMLHttpRequest",
-                       "Referer": f"{SITE}/"},
-              timeout=30)
+    r = _get(s, f"{SITE}/backend.php",
+             headers={**H, "X-Requested-With": "XMLHttpRequest",
+                      "Referer": f"{SITE}/"},
+             params={"queryString": "", "prev_items": 0, "p": page})
     out, seen = [], set()
     for m in re.finditer(r'class="video_name"[^>]*>\s*<a href="/album/(\d+)"[^>]*>(.*?)</a>',
                          r.text, re.S):
@@ -80,7 +98,9 @@ def feed_page(s, page=1):
 
 def album_photos(s, album_id):
     """Album page -> (title, [photo_id, ...]) in page order."""
-    r = s.get(f"{SITE}/album/{album_id}", headers=H, timeout=40)
+    r = _get(s, f"{SITE}/album/{album_id}", timeout=90)
+    if r is None:
+        return "", []
     title = ""
     m = re.search(r"<title>(.*?)</title>", r.text, re.S)
     if m:
@@ -95,7 +115,9 @@ def album_photos(s, album_id):
 
 def spirit_for(s, pid):
     """Read the obfuscated token out of the photo page and undo the XOR."""
-    r = s.get(f"{SITE}/photo/{pid}", headers=H, timeout=30)
+    r = _get(s, f"{SITE}/photo/{pid}", timeout=45, tries=2)
+    if r is None:
+        return None
     m = re.search(r'annihilate\("([^"]+)"\s*,\s*(\d+)\)', r.text)
     if not m:
         return None
@@ -279,12 +301,14 @@ def _run():
             print("run budget hit, remaining albums left for next run", file=sys.stderr)
             break
         print(f"album {aid}", file=sys.stderr)
-        try:
-            if deliver_album(s, aid, title, now, seen):
-                done += 1
-        except Exception as e:
-            print(f"album {aid} failed: {e}", file=sys.stderr)
-        time.sleep(2)
+        for attempt in range(3):
+            try:
+                if deliver_album(s, aid, title, now, seen):
+                    done += 1
+                break
+            except Exception as e:
+                print(f"album {aid} failed (try {attempt+1}/3): {e}", file=sys.stderr)
+                time.sleep(5 * (attempt + 1))
 
     print(f"delivered {done}/{len(queue)} albums", file=sys.stderr)
     return 0

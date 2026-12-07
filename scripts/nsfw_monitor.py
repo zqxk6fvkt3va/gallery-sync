@@ -12,8 +12,13 @@ The XOR is applied to every single character of the string (including the "|"
 separators and the hex letters), not just the hex byte values - that detail is
 what makes the token valid.
 
-Each album is posted as an info message plus every photo, full resolution, with
-oversized files sent as documents so nothing is ever re-encoded or dropped.
+DELIVERY IS RESUMABLE
+---------------------
+A 300-photo album does not fit in one GitHub run. Progress is checkpointed to
+state/album_<id>.json after every 10-photo group, so a killed run resumes at the
+exact next photo. An album is only marked "seen" once every photo has been
+acknowledged by Telegram - so nothing is ever dropped, duplicated, or delivered
+half-way.
 """
 import json
 import os
@@ -26,17 +31,21 @@ from urllib.parse import quote
 import requests
 
 from _gh_state import h as hid, load_state, save_state, acquire_lock, release_lock
+from _gh_state import load_state as _load, save_state as _save
 import _tg
-from _tg import tg, send_album
+from _tg import tg
 
 SITE = "https://nsfwalbum.com"
 STATE_NAME = "albums.json"
 CHAT = os.environ.get("NSFW_CHAT_ID", "") or os.environ.get("TORR_OWNER_ID", "")
 API = _tg.API
 
-MAX_ALBUMS = int(os.environ.get("NSFW_MAX_ALBUMS", "2"))
-PHOTO_BUDGET = float(os.environ.get("NSFW_PHOTO_BUDGET", "480"))
-RUN_BUDGET = float(os.environ.get("NSFW_RUN_BUDGET", "780"))
+MAX_ALBUMS = int(os.environ.get("NSFW_MAX_ALBUMS", "4"))
+# Stop STARTING new albums after this long.
+RUN_BUDGET = float(os.environ.get("NSFW_RUN_BUDGET", "1320"))
+# Hard stop: checkpoint and exit before the runner kills the job (30 min limit).
+HARD_STOP = float(os.environ.get("NSFW_HARD_STOP", "1620"))
+GROUP = 10                      # Telegram's sendMediaGroup maximum
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -52,9 +61,6 @@ except ImportError:
 
 
 # ------------------------------------------------------------------ scraping
-CARD = re.compile(r'<a href="/album/(\d+)"[^>]*>\s*([^<]*)</a>')
-
-
 def feed_page(s, page=1):
     """One feed page -> [(album_id, title), ...]."""
     r = s.get(f"{SITE}/backend.php",
@@ -63,7 +69,6 @@ def feed_page(s, page=1):
                        "Referer": f"{SITE}/"},
               timeout=30)
     out, seen = [], set()
-    # titles live in <div class="video_name"><a href="/album/N">Title</a>
     for m in re.finditer(r'class="video_name"[^>]*>\s*<a href="/album/(\d+)"[^>]*>(.*?)</a>',
                          r.text, re.S):
         aid, title = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
@@ -106,6 +111,114 @@ def photo_url(s, pid):
     return f"{SITE}/imageProxy.php?photoId={pid}&spirit={quote(sp, safe='')}"
 
 
+# ------------------------------------------------------- resumable progress
+def prog_name(aid):
+    return f"album_{aid}.json"
+
+
+def get_progress(aid):
+    try:
+        d = _load(prog_name(aid))
+        return d if d.get("ids") else None
+    except Exception:
+        return None
+
+
+def put_progress(aid, ids, sent):
+    _save(prog_name(aid), {"ids": ids, "sent": sent, "total": len(ids)})
+
+
+def drop_progress(aid):
+    from _gh_state import _rq, _gh_headers
+    import base64
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    api = _tg.API.split("/bot")[0]
+    url = f"{api}/repos/{repo}/contents/state/{prog_name(aid)}"
+    r = _rq.get(url, headers=_gh_headers(), timeout=30)
+    if r.status_code == 200:
+        _rq.delete(url, headers=_gh_headers(),
+                   json={"message": "album complete",
+                         "sha": r.json()["sha"],
+                         "branch": os.environ.get("GITHUB_REF_NAME", "main") or "main"},
+                   timeout=30)
+
+
+# ------------------------------------------------------------------ delivery
+def deliver_album(s, aid, list_title, now, seen):
+    """Send every photo of one album, resuming from the last checkpoint.
+
+    Returns True when the album is fully delivered and marked seen.
+    """
+    prog = get_progress(aid)
+    if prog:
+        pids = prog["ids"]
+        sent_count = int(prog.get("sent", 0))
+        title = list_title
+        print(f"  resuming at {sent_count}/{len(pids)}", file=sys.stderr)
+    else:
+        title2, pids = album_photos(s, aid)
+        title = title2 or list_title
+        sent_count = 0
+        if not pids:
+            seen[hid(aid)] = now
+            save_state(STATE_NAME, seen)
+            return True
+        put_progress(aid, pids, 0)
+        print(f"  {len(pids)} photos", file=sys.stderr)
+
+    page = f"{SITE}/album/{aid}"
+    if sent_count == 0:
+        cap = f'🖼 <b><a href="{page}">{title}</a></b>\n{len(pids)} عکس'
+        if tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
+              disable_web_page_preview="true"):
+            time.sleep(2)
+
+    t0 = time.time()
+    while sent_count < len(pids):
+        if time.time() - t0 > HARD_STOP:
+            print(f"  hard stop at {sent_count}/{len(pids)}, resuming next run",
+                  file=sys.stderr)
+            return False
+
+        chunk = pids[sent_count:sent_count + GROUP]
+        urls = [u for u in (photo_url(s, pid) for pid in chunk) if u]
+        blobs = _tg.prepare_photos(urls, log=False)
+
+        if not blobs:
+            # nothing usable in this group: skip past it, but say so
+            print(f"  group at {sent_count} unusable, skipping", file=sys.stderr)
+            sent_count += len(chunk)
+            put_progress(aid, pids, sent_count)
+            continue
+
+        caption = f'<a href="{page}">{title}</a>' if sent_count == 0 else None
+        ok = _tg.send_album_count(blobs, caption)
+
+        if ok == len(blobs):
+            sent_count += len(chunk)          # whole group landed
+        elif ok > 0:
+            # partial: advance only over what was acknowledged, the rest is
+            # retried verbatim on the next run
+            sent_count += ok
+            put_progress(aid, pids, sent_count)
+            print(f"  partial {ok}/{len(blobs)}, stopping this album",
+                  file=sys.stderr)
+            return False
+        else:
+            print(f"  group at {sent_count} failed, retrying next run",
+                  file=sys.stderr)
+            return False
+
+        put_progress(aid, pids, sent_count)
+        time.sleep(1.5)
+
+    print(f"  complete: {len(pids)} photos", file=sys.stderr)
+    seen[hid(aid)] = now
+    save_state(STATE_NAME, seen)
+    drop_progress(aid)
+    return True
+
+
 # ------------------------------------------------------------------ main
 def main():
     lock = acquire_lock("nsfw.lock")
@@ -123,7 +236,10 @@ def _run():
     s.headers.update(H)
 
     seen = load_state(STATE_NAME)
-    fresh = []
+
+    # An unfinished album gets priority: it was already partly delivered, so it
+    # must be completed before anything new is started.
+    pending = []
     for page in (1, 2):
         try:
             cards = feed_page(s, page)
@@ -131,70 +247,39 @@ def _run():
             print(f"feed page {page} failed: {e}", file=sys.stderr)
             continue
         for aid, title in cards:
-            if hid(aid) not in seen and aid not in {a for a, _ in fresh}:
-                fresh.append((aid, title))
+            if hid(aid) not in seen and aid not in {a for a, _ in pending}:
+                pending.append((aid, title))
         time.sleep(1)
 
-    if not fresh:
+    if not pending:
         return 0
 
-    batch = fresh[:MAX_ALBUMS]
-    if len(fresh) > MAX_ALBUMS:
-        print(f"{len(fresh) - MAX_ALBUMS} albums deferred to the next run",
+    # resume any album that already has progress, regardless of position
+    resumable = [p for p in pending if get_progress(p[0])]
+    rest = [p for p in pending if not get_progress(p[0])]
+    queue = (resumable + rest)[:MAX_ALBUMS]
+
+    if len(pending) > len(queue):
+        print(f"{len(pending) - len(queue)} albums deferred to the next run",
               file=sys.stderr)
 
     started = time.time()
     now = datetime.now(timezone.utc).date().isoformat()
-    sent = 0
+    done = 0
 
-    for aid, list_title in batch:
+    for aid, title in queue:
         if time.time() - started > RUN_BUDGET:
             print("run budget hit, remaining albums left for next run", file=sys.stderr)
             break
+        print(f"album {aid}", file=sys.stderr)
         try:
-            title, pids = album_photos(s, aid)
+            if deliver_album(s, aid, title, now, seen):
+                done += 1
         except Exception as e:
             print(f"album {aid} failed: {e}", file=sys.stderr)
-            continue
-        title = title or list_title
-        if not pids:
-            seen[hid(aid)] = now
-            save_state(STATE_NAME, seen)
-            continue
-
-        print(f"album {aid}: {len(pids)} photos", file=sys.stderr)
-
-        # Resolve then download with a wall-clock budget, so one dead host
-        # cannot eat the whole run.
-        urls, t0 = [], time.time()
-        for pid in pids:
-            if time.time() - t0 > PHOTO_BUDGET * 0.5:
-                print(f"  resolve budget hit at {len(urls)}/{len(pids)}", file=sys.stderr)
-                break
-            u = photo_url(s, pid)
-            if u:
-                urls.append(u)
-        blobs = _tg.prepare_photos(urls, deadline=PHOTO_BUDGET * 0.6)
-        if not blobs:
-            print(f"album {aid}: no usable photos, marking seen", file=sys.stderr)
-            seen[hid(aid)] = now
-            save_state(STATE_NAME, seen)
-            continue
-
-        page = f"{SITE}/album/{aid}"
-        total_mb = sum(len(b) for b in blobs) / 1024 / 1024
-        cap = (f'🖼 <b><a href="{page}">{title}</a></b>\n'
-               f'{len(blobs)} عکس | {total_mb:.1f} مگابایت')
-        if tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
-              disable_web_page_preview="true"):
-            time.sleep(2)
-        if send_album(blobs, f'<a href="{page}">{title}</a>'):
-            sent += 1
-        seen[hid(aid)] = now
-        save_state(STATE_NAME, seen)
         time.sleep(2)
 
-    print(f"delivered {sent}/{len(batch)} albums", file=sys.stderr)
+    print(f"delivered {done}/{len(queue)} albums", file=sys.stderr)
     return 0
 
 

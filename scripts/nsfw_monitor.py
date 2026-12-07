@@ -124,8 +124,11 @@ def get_progress(aid):
         return None
 
 
-def put_progress(aid, ids, sent):
-    _save(prog_name(aid), {"ids": ids, "sent": sent, "total": len(ids)})
+def put_progress(aid, ids, sent, head_sent=False):
+    """Checkpoint progress. `head_sent` records that the title message already
+    went out, so a resumed run does not post it a second time."""
+    _save(prog_name(aid), {"ids": ids, "sent": sent, "total": len(ids),
+                           "head_sent": bool(head_sent)})
 
 
 def drop_progress(aid):
@@ -154,23 +157,27 @@ def deliver_album(s, aid, list_title, now, seen):
         pids = prog["ids"]
         sent_count = int(prog.get("sent", 0))
         title = list_title
+        head_sent = bool(prog.get("head_sent", sent_count > 0))
         print(f"  resuming at {sent_count}/{len(pids)}", file=sys.stderr)
     else:
         title2, pids = album_photos(s, aid)
         title = title2 or list_title
         sent_count = 0
+        head_sent = False
         if not pids:
             seen[hid(aid)] = now
             save_state(STATE_NAME, seen)
             return True
-        put_progress(aid, pids, 0)
+        put_progress(aid, pids, 0, False)
         print(f"  {len(pids)} photos", file=sys.stderr)
 
     page = f"{SITE}/album/{aid}"
-    if sent_count == 0:
+    if not head_sent:
         cap = f'🖼 <b><a href="{page}">{title}</a></b>\n{len(pids)} عکس'
         if tg("sendMessage", chat_id=CHAT, text=cap, parse_mode="HTML",
               disable_web_page_preview="true"):
+            head_sent = True
+            put_progress(aid, pids, sent_count, True)   # never post it twice
             time.sleep(2)
 
     t0 = time.time()
@@ -188,7 +195,7 @@ def deliver_album(s, aid, list_title, now, seen):
             # nothing usable in this group: skip past it, but say so
             print(f"  group at {sent_count} unusable, skipping", file=sys.stderr)
             sent_count += len(chunk)
-            put_progress(aid, pids, sent_count)
+            put_progress(aid, pids, sent_count, head_sent)
             continue
 
         caption = f'<a href="{page}">{title}</a>' if sent_count == 0 else None
@@ -200,7 +207,7 @@ def deliver_album(s, aid, list_title, now, seen):
             # partial: advance only over what was acknowledged, the rest is
             # retried verbatim on the next run
             sent_count += ok
-            put_progress(aid, pids, sent_count)
+            put_progress(aid, pids, sent_count, head_sent)
             print(f"  partial {ok}/{len(blobs)}, stopping this album",
                   file=sys.stderr)
             return False
@@ -209,7 +216,7 @@ def deliver_album(s, aid, list_title, now, seen):
                   file=sys.stderr)
             return False
 
-        put_progress(aid, pids, sent_count)
+        put_progress(aid, pids, sent_count, head_sent)
         time.sleep(1.5)
 
     print(f"  complete: {len(pids)} photos", file=sys.stderr)

@@ -250,6 +250,57 @@ def deliver_album(s, aid, list_title, now, seen):
     return True
 
 
+
+def probe_album(s, aid):
+    """Does this album id exist? (the feed is cached, so ids are the real index)"""
+    try:
+        r = s.get(f"{SITE}/album/{aid}", headers=H, timeout=25)
+    except Exception:
+        return False
+    return r.status_code == 200 and "/photo/" in r.text
+
+
+def scan_new_ids(s, seen, start=None, gap=40):
+    """Walk album ids upward and collect every one that exists.
+
+    The feed is cached server-side for hours, so it silently lags behind the
+    real site: ids above the feed's maximum can already be live. Ids are
+    sequential, so the honest way to find them is to probe. We stop after `gap`
+    consecutive misses, which means we reached the not-yet-created range.
+    """
+    ids = [int(a) for a in seen_album_ids(s, seen)]
+    if start is None:
+        start = (max(ids) if ids else 0) - 15      # overlap a little, dedupe handles it
+    found, misses, aid = [], 0, start
+    budget = int(os.environ.get("NSFW_PROBE_MAX", "120"))
+    probed = 0
+    while misses < gap and probed < budget:
+        if probe_album(s, aid):
+            if hid(str(aid)) not in seen:
+                found.append((str(aid), ""))
+            misses = 0
+        else:
+            misses += 1
+        aid += 1
+        probed += 1
+        time.sleep(0.4)
+    print(f"  probed {probed} ids, {len(found)} new, stopped after {misses} misses",
+          file=sys.stderr)
+    return found
+
+
+def seen_album_ids(s, seen):
+    """Best-effort: the highest ids we already know, from the feed."""
+    out = []
+    try:
+        for p in (1, 2):
+            for aid, _ in feed_page(s, p):
+                out.append(aid)
+    except Exception:
+        pass
+    return out
+
+
 # ------------------------------------------------------------------ main
 def main():
     lock = acquire_lock("nsfw.lock")
@@ -281,6 +332,14 @@ def _run():
             if hid(aid) not in seen and aid not in {a for a, _ in pending}:
                 pending.append((aid, title))
         time.sleep(1)
+
+    # the feed is cached for hours; probe ids past its tip to catch what it hides
+    try:
+        for aid, _t in scan_new_ids(s, seen):
+            if aid not in {a for a, _ in pending}:
+                pending.append((aid, ""))
+    except Exception as e:
+        print(f"id scan failed: {e}", file=sys.stderr)
 
     if not pending:
         return 0

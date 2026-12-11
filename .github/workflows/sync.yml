@@ -39,6 +39,7 @@ jobs:
           GH_PAT: ${{ secrets.STATE_TOKEN }}
           TG_AS_DOCUMENT: "1"      # keep originals bit-identical
           NSFW_MAX_ALBUMS: "4"
+          NSFW_PROBE_MAX: "120"
         working-directory: scripts
         run: |
           set +e

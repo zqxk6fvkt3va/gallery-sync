@@ -105,6 +105,12 @@ def tg(method, files=None, **payload):
 # has. Telegram's own limit for a photo is 10 MB and 20 MB for a document, so
 # anything sane passes through untouched.
 MAX_BYTES = 10 * 1024 * 1024     # hard Telegram limit for sendPhoto
+
+# Digests of files we had to alter (re-encoded or padded). The caption of
+# such a photo gets an explicit note, so the user is never shown a
+# degraded copy while believing it is the original.
+ALTERED = set()
+MARKER = "\n⚠️ این تصویر برای ارسال در تلگرام تغییر داده شده — نسخه‌ی اصلی با کیفیت کامل موجود نیست."
 JPEG_Q = 95                      # only used for formats that must be converted
 
 
@@ -124,13 +130,41 @@ def _normalise(blob):
     except Exception:
         return None
 
-    if fmt in ("JPEG", "JPG") and len(blob) <= (DOC_MAX if AS_DOCUMENT else MAX_BYTES):
+    # The ratio check must come BEFORE the "keep the original" shortcut: a
+    # 40:1 panorama is a perfectly valid JPEG, yet Telegram rejects it outright.
+    w, h = size
+    extreme = bool(w and h and max(w, h) / min(w, h) > 20)
+
+    if not extreme and fmt in ("JPEG", "JPG") and \
+            len(blob) <= (DOC_MAX if AS_DOCUMENT else MAX_BYTES):
         return blob                        # byte-for-byte original: zero loss
 
-    if fmt in ("JPEG", "JPG"):
+    if not extreme and fmt in ("JPEG", "JPG"):
         # too big to send as a photo, but still valid: keep it intact so the
         # caller can deliver it as a document instead of degrading it
         return blob
+
+    # Telegram refuses files whose aspect ratio exceeds ~20:1. Pad such an image
+    # out to 20:1 instead of dropping it, and mark it as altered.
+    if extreme:
+        im0 = Image.open(io.BytesIO(blob)).convert("RGB")
+        if w >= h:
+            new_h = max(h, w // 20)
+            canvas = Image.new("RGB", (w, new_h), (0, 0, 0))
+            canvas.paste(im0, (0, (new_h - h) // 2))
+        else:
+            new_w = max(w, h // 20)
+            canvas = Image.new("RGB", (new_w, h), (0, 0, 0))
+            canvas.paste(im0, ((new_w - w) // 2, 0))
+        out = io.BytesIO()
+        canvas.save(out, "JPEG", quality=JPEG_Q, optimize=True, subsampling=0)
+        data = out.getvalue()
+        if len(data) > 4096:
+            ALTERED.add(hashlib.sha1(data).hexdigest())
+            print(f"  padded {w}x{h} -> {canvas.size[0]}x{canvas.size[1]}",
+                  file=sys.stderr)
+            return data
+        return None
 
     im = Image.open(io.BytesIO(blob)).convert("RGB")
     # shrinking is only a fallback for oversize files, never a default
@@ -145,7 +179,10 @@ def _normalise(blob):
             work.save(out, "JPEG", quality=q, optimize=True, subsampling=0)
             data = out.getvalue()
             if len(data) <= MAX_BYTES:
-                return data if len(data) > 4096 else None
+                if len(data) > 4096:
+                    ALTERED.add(hashlib.sha1(data).hexdigest())
+                    return data
+                return None
         scale *= 0.85                       # still too big: step the pixels down
         if scale < 0.25:
             return None
@@ -241,6 +278,9 @@ def prepare_photos(urls, log=True, deadline=None):
 
 
 def _group(blobs, caption):
+    # if any file in this group was re-encoded or padded, say so on the caption
+    if caption and any(hashlib.sha1(b).hexdigest() in ALTERED for b in blobs):
+        caption = caption + MARKER
     kind = "document" if AS_DOCUMENT else "photo"
     files = {f"p{i}": (f"p{i}.jpg", b, "image/jpeg") for i, b in enumerate(blobs)}
     media = [{"type": kind, "media": f"attach://p{i}"} for i in range(len(blobs))]
